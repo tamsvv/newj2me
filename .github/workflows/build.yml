@@ -1,0 +1,166 @@
+name: Build APK
+
+# Cách dùng: chỉ cần đưa file .zip mã nguồn lên thư mục gốc của repo (không cần giải nén)
+# cùng file này (.github/workflows/build.yml). Workflow tự giải nén và build.
+# Nếu bạn đã giải nén sẵn mã nguồn ở thư mục gốc thì workflow cũng build luôn.
+#
+# Kết quả: APK nằm ở mục Releases của repo (tải trực tiếp, không bị nén zip).
+# Bản sao lưu cũng có trong Actions > lần chạy > Artifacts.
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Tìm và giải nén mã nguồn
+        id: src
+        run: |
+          set -eu
+          if [ -f settings.gradle.kts ]; then
+            DIR=.
+            echo "Mã nguồn đã nằm ở thư mục gốc."
+          else
+            ZIP=""
+            for z in ./*.zip; do
+              [ -e "$z" ] || continue
+              if unzip -l "$z" | grep -q 'settings.gradle.kts'; then
+                ZIP="$z"
+                break
+              fi
+            done
+            if [ -z "$ZIP" ]; then
+              echo "::error::Không thấy file .zip mã nguồn (chứa settings.gradle.kts) ở thư mục gốc repo. Hãy upload file zip lên thư mục gốc."
+              exit 1
+            fi
+            echo "Giải nén: $ZIP"
+            mkdir -p _src
+            unzip -q -o "$ZIP" -d _src
+            SETTINGS=$(find _src -name settings.gradle.kts | head -n 1)
+            DIR=$(dirname "$SETTINGS")
+          fi
+          echo "Thư mục dự án: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Bổ sung TinySoundFont nếu thiếu
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          set -eu
+          TSF=app/src/main/cpp/mmapi_tsf/TinySoundFont
+          if [ ! -f "$TSF/tsf.h" ]; then
+            rm -rf "$TSF"
+            git clone https://github.com/schellingb/TinySoundFont.git "$TSF"
+            git -C "$TSF" checkout 92a8f0e9fe3c98358be7d8564db21fc4b1142d04
+            rm -rf "$TSF/.git"
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: ${{ runner.os }}-gradle-
+
+      - name: Chuẩn bị Android SDK và NDK
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          set -u
+          NDK=$(grep -E '^ndk[[:space:]]*=' gradle/libs.versions.toml | sed -E 's/.*"(.*)".*/\1/')
+          echo "NDK cần dùng: $NDK"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "ndk;$NDK" || echo "::warning::Không cài sẵn được NDK, để Gradle tự tải."
+          else
+            echo "::warning::Không thấy sdkmanager, để Gradle tự tải SDK/NDK."
+          fi
+
+      - name: Tạo khóa ký APK
+        working-directory: ${{ steps.src.outputs.dir }}
+        env:
+          ENCODED_KEYSTORE: ${{ secrets.SIGNING_KEY }}
+          ENCODED_PROPS: ${{ secrets.KEYSTORE_PROPERTIES }}
+        run: |
+          set -eu
+          if [ -n "$ENCODED_KEYSTORE" ] && [ -n "$ENCODED_PROPS" ]; then
+            echo "Dùng khóa ký riêng từ secrets."
+            printf '%s' "$ENCODED_KEYSTORE" | base64 -di > app/keystore.jks
+            printf '%s' "$ENCODED_PROPS" | base64 -di > keystore.properties
+          else
+            echo "Không có secrets, tạo khóa tạm (mỗi lần build là một khóa khác nhau)."
+            keytool -genkeypair -keystore app/keystore.jks -storepass ultimate123 -keypass ultimate123 \
+              -alias ultimate -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=J2ME Loader Ultimate"
+            printf 'storeFile=keystore.jks\nstorePassword=ultimate123\nkeyAlias=ultimate\nkeyPassword=ultimate123\n' > keystore.properties
+          fi
+
+      - name: Build bản debug
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" assembleOpenDebug
+
+      - name: Build bản release
+        continue-on-error: true
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          ./gradlew --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" assembleOpenRelease
+
+      - name: Gom file APK
+        run: |
+          set -eu
+          mkdir -p dist
+          DIR="${{ steps.src.outputs.dir }}"
+          for v in debug release; do
+            f=$(find "$DIR/app/build/outputs/apk/open/$v" -name '*.apk' 2>/dev/null | head -n 1 || true)
+            if [ -n "$f" ]; then
+              cp "$f" "dist/J2ME-Loader-Ultimate-$v.apk"
+            fi
+          done
+          ls -la dist
+          [ -n "$(ls -A dist)" ] || { echo "::error::Không có APK nào được tạo."; exit 1; }
+
+      - name: Upload APK (artifact dự phòng)
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Đăng APK lên Releases (tải trực tiếp, không cần giải nén)
+        uses: ncipollo/release-action@v1
+        with:
+          tag: build-${{ github.run_number }}
+          commit: ${{ github.sha }}
+          name: J2ME Loader Ultimate - build ${{ github.run_number }}
+          body: |
+            Bản build tự động từ commit ${{ github.sha }}.
+            - `J2ME-Loader-Ultimate-release.apk`: bản tối ưu (nên dùng, nếu có)
+            - `J2ME-Loader-Ultimate-debug.apk`: bản debug (dự phòng)
+          prerelease: true
+          allowUpdates: true
+          artifacts: dist/*.apk
